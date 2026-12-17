@@ -1,0 +1,961 @@
+def read_table_ist(delta_table_name):
+    try:
+        read_table_df = spark.sql(f"""
+            SELECT *
+            FROM {delta_table_name}
+            WHERE last_sync_date = DATE(from_utc_timestamp(current_timestamp(), 'Asia/Kolkata'))
+        """)
+        print(f"Successfully read table: {delta_table_name}")
+        return read_table_df
+    except Exception as e:
+        print(f"Failed to read table: {delta_table_name}. Error: {str(e)}")
+		
+		
+		
+from delta.tables import DeltaTable
+from pyspark.sql import DataFrame #, SparkSession
+from pyspark.sql import functions as F
+
+# spark = SparkSession.builder.getOrCreate()
+
+
+# -------------------------------------------------------------------------
+# Helper: Detect if target is Unity Catalog table or filesystem path
+# -------------------------------------------------------------------------
+def is_table_identifier(name: str) -> bool:
+    """
+    Detect if the provided name is a Unity Catalog table identifier
+    vs. a filesystem path.
+
+    Examples:
+    True  → catalog.schema.table
+    True  → schema.table
+    False → /mnt/silver/table
+    False → dbfs:/mnt/silver/table
+    """
+    return (
+        "." in name
+        and not name.startswith("/")
+        and not name.startswith("dbfs:")
+    )
+
+
+# -------------------------------------------------------------------------
+# Main Function: write_to_silver()
+# -------------------------------------------------------------------------
+def write_to_silver(
+    df: DataFrame,
+    silver_target: str,                    # path OR UC table
+    write_mode: str = "merge",             # merge | overwrite | append
+    merge_keys: list = None,
+    partition_cols: list = None,
+    repartition_cols: list = None,
+    num_repartitions: int = None,
+    optimize_zorder: list = None,
+    schema_evolution: bool = False,
+    overwrite_schema: bool = False,
+    enable_auto_optimize: bool = False,
+    is_streaming: bool = False,
+    checkpoint_path: str = None,
+    replace_where_col: str = None
+):
+    """
+    Final, production-ready Silver layer writer compatible with both:
+    - Unity Catalog tables (catalog.schema.table)
+    - Filesystem paths (/mnt/silver/table)
+
+    Supports merge, append, overwrite, schema evolution, optimize, streaming.
+    """
+
+    print("=== START write_to_silver() ===")
+
+    # ----------------------------------------------------------------------
+    # 1. Auto-optimize configuration
+    # ----------------------------------------------------------------------
+    if enable_auto_optimize:
+        spark.conf.set("spark.databricks.delta.optimizeWrite.enabled", "true")
+        spark.conf.set("spark.databricks.delta.autoCompact.enabled", "true")
+
+    # ----------------------------------------------------------------------
+    # 2. Schema evolution
+    # ----------------------------------------------------------------------
+    if schema_evolution:
+        spark.conf.set("spark.databricks.delta.schema.autoMerge.enabled", "true")
+
+    # ----------------------------------------------------------------------
+    # 3. Repartition logic
+    # ----------------------------------------------------------------------
+    if repartition_cols and num_repartitions:
+        df = df.repartition(num_repartitions, *repartition_cols)
+    elif repartition_cols:
+        df = df.repartition(*repartition_cols)
+    elif num_repartitions:
+        df = df.repartition(num_repartitions)
+
+    # ----------------------------------------------------------------------
+    # 4. STREAMING MODE
+    # ----------------------------------------------------------------------
+    if is_streaming:
+        if not checkpoint_path:
+            raise Exception("Streaming mode requires checkpoint_path.")
+
+        writer = (
+            df.writeStream
+                .format("delta")
+                .option("checkpointLocation", checkpoint_path)
+        )
+
+        if partition_cols:
+            writer = writer.partitionBy(*partition_cols)
+
+        if is_table_identifier(silver_target):
+            writer.table(silver_target)
+        else:
+            writer.start(silver_target)
+
+        print("=== Streaming write started ===")
+        return
+
+    # ----------------------------------------------------------------------
+    # 5. CHECK IF TARGET EXISTS
+    # ----------------------------------------------------------------------
+    target_is_table = is_table_identifier(silver_target)
+    print("Checking if target is table...", target_is_table)
+
+    target_exists = False
+    print("Initializing target existence check...", target_exists)
+
+    if target_is_table:
+        # UC table existence check
+        target_exists = spark.catalog.tableExists(silver_target)
+    else:
+        # Delta path existence check
+        target_exists = DeltaTable.isDeltaTable(spark, silver_target)
+    
+    print("Target exists:", target_exists)
+
+    # ----------------------------------------------------------------------
+    # 6. CREATE EMPTY TARGET IF NOT EXISTS
+    # ----------------------------------------------------------------------
+    if not target_exists:
+        print(f"Target does not exist. Creating: {silver_target}")
+
+        writer = (
+            df.limit(0)
+              .write
+              .format("delta")
+              .mode("overwrite")
+        )
+
+        if partition_cols:
+            writer = writer.partitionBy(*partition_cols)
+
+        if target_is_table:
+            writer.saveAsTable(silver_target)
+        else:
+            writer.save(silver_target)
+
+    # ----------------------------------------------------------------------
+    # 7. WRITE MODE: OVERWRITE (supports region-based replaceWhere)
+    # ----------------------------------------------------------------------
+    if write_mode == "overwrite":
+        writer = (
+            df.write
+              .format("delta")
+              .mode("overwrite")
+              .option("overwriteSchema", "true" if overwrite_schema else "false")
+        )
+
+        # Partial overwrite: replace only rows matching incoming values in replace_where_col
+        if replace_where_col and target_exists:
+            distinct_vals = [row[0] for row in df.select(replace_where_col).distinct().collect() if row[0] is not None]
+            if distinct_vals:
+                quoted = ", ".join([f"'{v}'" for v in distinct_vals])
+                predicate = f"{replace_where_col} IN ({quoted})"
+                writer = writer.option("replaceWhere", predicate)
+                print(f"  [replaceWhere] Predicate: {predicate}")
+            else:
+                print(f"  [replaceWhere] WARNING: No non-null values in '{replace_where_col}'. Falling back to full overwrite.")
+
+        if partition_cols:
+            writer = writer.partitionBy(*partition_cols)
+
+        if target_is_table:
+            writer.saveAsTable(silver_target)
+        else:
+            writer.save(silver_target)
+
+        print("=== Completed: Overwrite ===")
+
+    # ----------------------------------------------------------------------
+    # 8. WRITE MODE: APPEND
+    # ----------------------------------------------------------------------
+    elif write_mode == "append":
+        writer = df.write.format("delta").mode("append")
+
+        if schema_evolution:
+            writer = writer.option("mergeSchema", "true")
+
+        if partition_cols:
+            writer = writer.partitionBy(*partition_cols)
+
+        if target_is_table:
+            writer.saveAsTable(silver_target)
+        else:
+            writer.save(silver_target)
+
+        print("=== Completed: Append ===")
+
+    # ----------------------------------------------------------------------
+    # 9. WRITE MODE: MERGE (NULL-SAFE)
+    # ----------------------------------------------------------------------
+    elif write_mode == "merge":
+        if not merge_keys:
+            raise Exception("merge_keys must be provided for merge mode.")
+
+        if target_is_table:
+            delta_tbl = DeltaTable.forName(spark, silver_target)
+        else:
+            delta_tbl = DeltaTable.forPath(spark, silver_target)
+
+        # FIX: Use <=> (null-safe equality) to prevent duplicates when merge keys contain NULLs
+        merge_condition = " AND ".join([f"t.{k} <=> s.{k}" for k in merge_keys])
+
+        (
+            delta_tbl.alias("t")
+                .merge(df.alias("s"), merge_condition)
+                .whenMatchedUpdateAll()
+                .whenNotMatchedInsertAll()
+                .execute()
+        )
+
+        print("=== Completed: Merge (UPSERT) ===")
+
+    else:
+        raise Exception("write_mode must be: merge | overwrite | append")
+
+    # ----------------------------------------------------------------------
+    # 10. ZORDER OPTIMIZE
+    # ----------------------------------------------------------------------
+    if optimize_zorder:
+        if target_is_table:
+            sql = f"OPTIMIZE {silver_target} ZORDER BY ({','.join(optimize_zorder)})"
+        else:
+            sql = f"OPTIMIZE delta.`{silver_target}` ZORDER BY ({','.join(optimize_zorder)})"
+        print(sql)
+        spark.sql(sql)
+
+    print("=== END write_to_silver() ===")
+	
+	
+from pyspark.sql.functions import (
+    col,
+    regexp_replace,
+    to_date,
+    when,
+    expr,
+    trim
+)
+
+# ---------------------------------------------------------
+# READ BRONZE TABLE
+# ---------------------------------------------------------
+
+lrbronzeDf = read_table("bronze.aci.layer_register")
+
+if lrbronzeDf.isEmpty():
+
+    print("Empty Layer Register DataFrame")
+
+else:
+
+    transformedLrBronzeDf = (
+
+        lrbronzeDf
+
+        # ---------------------------------------------------------
+        # IDENTIFIERS / DATES
+        # ---------------------------------------------------------
+
+        .withColumn(
+            "Operation_Number",
+            col("Operation_Number").cast("int")
+        )
+        .withColumn(
+            "Posting_Date",
+            when(
+                trim(col("Posting_Date").cast("string")).isin("-", ""),
+                lit(None).cast("date")
+            )
+            .when(
+                trim(col("Posting_Date").cast("string")).rlike(r"^\d+$"),
+                expr(
+                    "date_add(DATE'1899-12-30', CAST(Posting_Date AS INT))"
+                )
+            )
+            .otherwise(
+                coalesce(
+                    to_date(
+                        trim(col("Posting_Date").cast("string")),
+                        "dd-MM-yyyy"
+                    ),
+                    to_date(
+                        trim(col("Posting_Date").cast("string")),
+                        "dd-MMM-yy"
+                    ),
+                    to_date(
+                        trim(col("Posting_Date").cast("string")),
+                        "dd-MMM-yyyy"
+                    )
+                )
+            )
+        )
+
+        .withColumn(
+            "Week_no",
+            col("Week_no").cast("int")
+        )
+
+        .withColumn(
+            "Age_in_Days",
+            col("Age_in_Days").cast("int")
+        )
+      
+       
+
+        # ---------------------------------------------------------
+        # FEMALE BIRD DETAILS
+        # ---------------------------------------------------------
+
+        .withColumn(
+            "Opening_Balance_Female_Birds",
+            regexp_replace(
+                regexp_replace(
+                    col("Opening_Balance_Female_Birds").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Female_Birds_Transfer_Sold",
+            regexp_replace(
+                regexp_replace(
+                    col("Female_Birds_Transfer_Sold").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Female_Birds_added",
+            regexp_replace(
+                regexp_replace(
+                    col("Female_Birds_added").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Female_Mortality_Nos",
+            regexp_replace(
+                regexp_replace(
+                    col("Female_Mortality_Nos").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Female_Mortality_ACT%",
+            regexp_replace(
+                regexp_replace(
+                    col("Female_Mortality_ACT%").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Female_Cumm_Mortality_ACT%",
+            regexp_replace(
+                regexp_replace(
+                    col("Female_Cumm_Mortality_ACT%").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Female_Retired_Culls",
+            regexp_replace(
+                regexp_replace(
+                    col("Female_Retired_Culls").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Female_Culls%",
+            regexp_replace(
+                regexp_replace(
+                    col("Female_Culls%").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Female_Runts_Nos",
+            regexp_replace(
+                regexp_replace(
+                    col("Female_Runts_Nos").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Female_Runts_%",
+            regexp_replace(
+                regexp_replace(
+                    col("Female_Runts_%").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Daily_Deplition_Female",
+            regexp_replace(
+                regexp_replace(
+                    col("Daily_Deplition_Female").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Cumm_Deplition_Female",
+            regexp_replace(
+                regexp_replace(
+                    col("Cumm_Deplition_Female").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Cumm_Deplition_Female_ACT%",
+            regexp_replace(
+                regexp_replace(
+                    col("Cumm_Deplition_Female_ACT%").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Female_Balance_Birds",
+            regexp_replace(
+                regexp_replace(
+                    col("Female_Balance_Birds").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        # ---------------------------------------------------------
+        # FEED
+        # ---------------------------------------------------------
+
+        .withColumn(
+            "Female_Feed_Daily_Consumption_KGS",
+            regexp_replace(
+                regexp_replace(
+                    col("Female_Feed_Daily_Consumption_KGS").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Female_Feed_Cost",
+            regexp_replace(
+                regexp_replace(
+                    col("Female_Feed_Cost").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        .withColumn(
+            "Per_Female_Feed_Consump_ACT",
+            regexp_replace(
+                regexp_replace(
+                    col("Per_Female_Feed_Consump_ACT").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Male_Feed_Daily_Consumption_KGS",
+            regexp_replace(
+                regexp_replace(
+                    col("Male_Feed_Daily_Consumption_KGS").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Male_Feed_Cost",
+            regexp_replace(
+                regexp_replace(
+                    col("Male_Feed_Cost").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        .withColumn(
+            "Per_Male_Feed_Consump_ACT",
+            regexp_replace(
+                regexp_replace(
+                    col("Per_Male_Feed_Consump_ACT").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        # ---------------------------------------------------------
+        # BIRD COST
+        # ---------------------------------------------------------
+
+        .withColumn(
+            "Total_PS_Bird_Cost_at_start_of_day_F+M",
+            regexp_replace(
+                regexp_replace(
+                    col("Total_PS_Bird_Cost_at_start_of_day_F+M").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        .withColumn(
+            "Depreciation_per_day",
+            regexp_replace(
+                regexp_replace(
+                    col("Depreciation_per_day").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        .withColumn(
+            "Total_bird_cost_at_end_of_day",
+            regexp_replace(
+                regexp_replace(
+                    col("Total_bird_cost_at_end_of_day").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Cost_Per_Bird",
+            regexp_replace(
+                regexp_replace(
+                    col("Cost_Per_Bird").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Total_culls_value",
+            regexp_replace(
+                regexp_replace(
+                    col("Total_culls_value").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        .withColumn(
+            "Males_Female_Transfer",
+            regexp_replace(
+                regexp_replace(
+                    col("Males_Female_Transfer").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        .withColumn(
+            "Male_Female_Addition",
+            regexp_replace(
+                regexp_replace(
+                    col("Male_Female_Addition").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        # ---------------------------------------------------------
+        # DAILY COSTS
+        # ---------------------------------------------------------
+
+        .withColumn(
+            "Female_+_Male_Daily_Feed_Cost",
+            regexp_replace(
+                regexp_replace(
+                    col("Female_+_Male_Daily_Feed_Cost").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        .withColumn(
+            "Total_daily_Medicine_Cost",
+            regexp_replace(
+                regexp_replace(
+                    col("Total_daily_Medicine_Cost").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        .withColumn(
+            "Total_daily_Vac_Cost",
+            regexp_replace(
+                regexp_replace(
+                    col("Total_daily_Vac_Cost").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        .withColumn(
+            "Total_daily_Med_+_Vac_Cost",
+            regexp_replace(
+                regexp_replace(
+                    col("Total_daily_Med_+_Vac_Cost").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        # ---------------------------------------------------------
+        # OVERHEADS
+        # ---------------------------------------------------------
+
+        .withColumn(
+            "Activity_1_Daily_Electricity",
+            regexp_replace(
+                regexp_replace(
+                    col("Activity_1_Daily_Electricity").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Activity_2_Daily_Labour",
+            regexp_replace(
+                regexp_replace(
+                    col("Activity_2_Daily_Labour").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Activity_3_Consum_Oth",
+            regexp_replace(
+                regexp_replace(
+                    col("Activity_3_Consum_Oth").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Total_Variable_production_OH",
+            regexp_replace(
+                regexp_replace(
+                    col("Total_Variable_production_OH").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Total_Variable_production_OH_per_HE",
+            regexp_replace(
+                regexp_replace(
+                    col("Total_Variable_production_OH_per_HE").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Activity_4_Fixed_OH",
+            regexp_replace(
+                regexp_replace(
+                    col("Activity_4_Fixed_OH").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Total_Fixed_production_OH_per_HE",
+            regexp_replace(
+                regexp_replace(
+                    col("Total_Fixed_production_OH_per_HE").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Total_Overheads_FOH+VOH",
+            regexp_replace(
+                regexp_replace(
+                    col("Total_Overheads_FOH+VOH").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        # ---------------------------------------------------------
+        # SHELL GRIT / MARBLE CHIPS
+        # ---------------------------------------------------------
+
+        .withColumn(
+            "Shell_Grit_Marble_Chips_Consump_KGS",
+            regexp_replace(
+                regexp_replace(
+                    col("Shell_Grit_Marble_Chips_Consump_KGS").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Cost_of_Shell_Grit_Marble_Chips",
+            regexp_replace(
+                regexp_replace(
+                    col("Cost_of_Shell_Grit_Marble_Chips").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        # ---------------------------------------------------------
+        # EGG PRODUCTION
+        # ---------------------------------------------------------
+
+        .withColumn(
+            "Total_Eggs_Production_nos",
+            regexp_replace(
+                regexp_replace(
+                    col("Total_Eggs_Production_nos").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Actual_HENDAY_%",
+            regexp_replace(
+                regexp_replace(
+                    col("Actual_HENDAY_%").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "STD_HENDAY_%",
+            regexp_replace(
+                regexp_replace(
+                    col("STD_HENDAY_%").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Egg_Rejection_Jumbo_nos",
+            regexp_replace(
+                regexp_replace(
+                    col("Egg_Rejection_Jumbo_nos").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Egg_Rejectionn_Table_nos",
+            regexp_replace(
+                regexp_replace(
+                    col("Egg_Rejectionn_Table_nos").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Egg_Rejection_Crack_nos",
+            regexp_replace(
+                regexp_replace(
+                    col("Egg_Rejection_Crack_nos").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Egg_Rejection_Leakage_nos",
+            regexp_replace(
+                regexp_replace(
+                    col("Egg_Rejection_Leakage_nos").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Hatching_Eggs_nos",
+            regexp_replace(
+                regexp_replace(
+                    col("Hatching_Eggs_nos").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "HE_Selection_%",
+            regexp_replace(
+                regexp_replace(
+                    col("HE_Selection_%").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,3)")
+        )
+
+        .withColumn(
+            "Jumbo_Eggs",
+            regexp_replace(
+                regexp_replace(
+                    col("Jumbo_Eggs").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        .withColumn(
+            "Total_cost_on_HE",
+            regexp_replace(
+                regexp_replace(
+                    col("Total_cost_on_HE").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        .withColumn(
+            "Total_cost_per_HE",
+            regexp_replace(
+                regexp_replace(
+                    col("Total_cost_per_HE").cast("string"),
+                    ",", ""
+                ),
+                r"^(.+)-$", r"-$1"
+            ).cast("decimal(18,2)")
+        )
+
+        # ---------------------------------------------------------
+        # SYNC DATE
+        # ---------------------------------------------------------
+
+        .withColumn(
+            "last_sync_date",
+            col("last_sync_date").cast("date")
+        )
+
+    )
+   
+
+    # ---------------------------------------------------------
+    # WRITE TO SILVER
+    # ---------------------------------------------------------
+
+    write_to_silver(
+        df=transformedLrBronzeDf,
+        silver_target="silver.aci.layer_register",
+        write_mode="overwrite"
+    )
+    print("Layer Register Silver table updated successfully.")
+	
+
+having all data in bronze but missing records in silver and geting some duplicates
